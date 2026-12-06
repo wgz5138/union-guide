@@ -16,7 +16,7 @@ v0.2 新增:
 用法:  python 稽核.py <週班1.xls> [週班2.xls ...] [月份 例 2026-06]
         python 稽核.py --quick 2026-06            # 快速模式，讀 快速名冊.csv
 """
-import os, sys, csv, re, traceback
+import os, sys, csv, re, traceback, unicodedata
 from datetime import date, datetime, timedelta
 import pandas as pd
 
@@ -53,6 +53,15 @@ def load_beds():
 def load_shifts():
     rows=_read_rows(F_SHIFTS); lst=[(r.get("班別") or "").strip() for r in rows]
     return [s for s in lst if s]
+
+def _norm_shift_(s):
+    """v3.57（跟 排班.py 同一顆蟲，同一天一起修）：班表 Excel 的「班別」欄若用中文
+    輸入法手滑打成全形字母（例如全形「Ｎ」而不是半形「N」），is_excluded_shift()
+    原本只對 len(tok)>=3 的代碼做模糊比對，大夜固定代碼「N」長度=1，完全只接受
+    「一模一樣」的字串比對——全形Ｎ跟半形N螢幕上長得一模一樣，但 `"Ｎ"=="N"` 是
+    False，比對失敗，大夜被當成正常班別放行。用 NFKC 正規化轉回半形再比對（半形
+    字元正規化後不變，不影響既有行為）。"""
+    return unicodedata.normalize("NFKC", (s or "").strip())
 
 def load_holidays():
     rows=_read_rows(F_HOLIDAY); hs=set()
@@ -99,9 +108,10 @@ def _shift_tok_in(tok, s):
     return re.search(pat, s) is not None
 
 def is_excluded_shift(s):
-    s=(s or "").strip()
+    s=_norm_shift_(s)
     if not s: return True
     for tok in SHIFT_EXCLUDE:
+        tok=_norm_shift_(tok)
         if s==tok: return True
         if len(tok)>=3 and _shift_tok_in(tok, s): return True
     return False
