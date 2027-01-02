@@ -1,6 +1,14 @@
 /**
- * 透析印藥水 LINE 小幫手 v6.5 — Apps Script
+ * 透析印藥水 LINE 小幫手 v6.6 — Apps Script
  * ════════════════════════════════════════════════════════
+ *  v6.6（2026-12-25，使用者實際回報）：印藥水提醒訊息「要印一區的藥水」太簡潔，
+ *   希望講清楚是幾月幾號、星期幾，不是只看日期還要自己換算星期幾。純文字呈現
+ *   改動，不影響任何判斷/排除邏輯。新增 `_weekdayCh_(d)`，`sendReminders()` 裡
+ *   組訊息用的 `md` 從單純「M/d」改成「M/d(週X)」（例：12/25(週五)）。
+ *   用 node vm 載入真實原始碼執行驗證：①`_weekdayCh_` 對7天（週日~週六）逐一
+ *   核對正確 ②`sendReminders()` 真的跑一次（含模擬的本週名單/提醒紀錄/對照資料），
+ *   擷取實際送出的 LINE 訊息文字，確認真的包含「M/d(週X)」格式，不是只測函式
+ *   本身，是連同訊息組裝、發送這條完整路徑一起驗證過。
  *  v6.5（2026-08-10）獨立派出的資安漏洞稽查agent找出的問題，逐項修（不含使用者明講
  *  「太麻煩不修」的Streamlit網頁加密碼那項）：
  *  【高】WRITE_SECRET 舊值「yaoshui2026」曾經被接續包.md文件明文寫出來，跟著公開
@@ -436,6 +444,12 @@ function parseYmd_(s) {
   return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
 }
 
+// v6.6（2026-12-25，使用者實際回報：提醒訊息「要印一區的藥水」太簡潔，希望講清楚
+// 幾月幾號、星期幾）：純粹的文字呈現小改動，不影響任何判斷邏輯。
+function _weekdayCh_(d) {
+  return ["週日","週一","週二","週三","週四","週五","週六"][d.getDay()];
+}
+
 
 /* ━━━━━━━━━━ 每日提醒（錨定「印藥水日」；兩層＋防重複＋補發）━━━━━━━━━━
  * v5.9（2026-07-21）加補發機制：v5.8修好「算錯天」之後，又發生「林欣儀/高翠盈這次
@@ -530,7 +544,9 @@ function sendReminders(catchUp) {
       if (sentKeys[key]) { dup++; continue; }              // 已經發過(不管是哪一天發的) → 跳過
       var uid2 = map[name];
       if (!uid2) { Logger.log("缺 userId：" + name); miss++; continue; }
-      var md = Utilities.formatDate(parseYmd_(info.printStr), tz, "M/d");
+      // v6.6：原本只有「M/d」，使用者反映太簡潔，看不出是星期幾，加上中文星期。
+      var _printDate = parseYmd_(info.printStr);
+      var md = Utilities.formatDate(_printDate, tz, "M/d") + "(" + _weekdayCh_(_printDate) + ")";
       var zone = info.areas.join("、");
       var zpart = zone ? ("「" + zone + "」") : "";
       // v6.2（#16）：印藥水日已經過去了才補發的情況，文案要講清楚是補發，
