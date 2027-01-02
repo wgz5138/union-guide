@@ -1,6 +1,27 @@
 /**
- * 透析印藥水 LINE 小幫手 v6.6 — Apps Script
+ * 透析印藥水 LINE 小幫手 v6.7 — Apps Script
  * ════════════════════════════════════════════════════════
+ *  v6.7（2027-01-02，使用者實際回報）：v6.6加了星期幾之後，使用者接著指出提醒訊息
+ *   只看得出「印日期」，看不出這批藥水是給哪一天治療用的（白班提前1天印、小夜
+ *   提前2天印，印日期≠治療日），常常看到訊息會忘記是給明天還是後天治療用的。
+ *   這個資訊其實 `排班.py` 早就算好了（`lab(T)` 產生的「週X M/D」標籤），只是
+ *   app.py 送資料到雲端時只送「印日期/區/姓名」3欄，把治療日這欄（當時標成
+ *   「多餘的治療欄」）擋在半路沒送出去。改法：
+ *   ① app.py `setWeek` 的 payload 多送第4欄「治療日」
+ *   ② `.gs` 的「本週名單」分頁schema從3欄擴成4欄（`ensureSheet_`/
+ *     `writeAllRowsFast_` 都同步改），`sendReminders()` 用表頭比對讀出這欄
+ *     （讀不到就整段省略，不會讓舊格式資料報錯——整份全新資料格式change不是
+ *     累加式migration，`writeAllRowsFast_`本來就是每次整份清空重寫，不用擔心
+ *     新舊欄位並存的問題）
+ *   ③ 訊息格式從「要印「一區」藥水喔」改成「要印「一區」M/d(週X)的藥水喔」，
+ *     治療日一樣套用跟印日期同款的「M/d(週X)」樣式，讀起來一致
+ *   用 node vm 載入真實原始碼執行驗證：①白班/小夜兩種情境訊息都正確同時顯示
+ *   印日期跟治療日 ②刻意測試「本週名單」停留在舊的3欄格式（沒有治療日欄）時，
+ *   訊息正確退回省略該段的舊寫法、不會拋出任何例外，確認向下相容。
+ *   ⚠️ 部署順序：這次同時動到 app.py（Streamlit，push就自動上線）跟 .gs（手動
+ *   部署）——**務必先部署.gs新版，再讓app.py新版上線**，順序顛倒的話，app.py
+ *   送出4欄資料、.gs舊版schema還停在3欄，`writeAllRowsFast_`的欄數保護機制會
+ *   直接拋例外，整個「送到雲端」會失敗（不是只差治療日沒顯示，是會整個壞掉）。
  *  v6.6（2026-12-25，使用者實際回報）：印藥水提醒訊息「要印一區的藥水」太簡潔，
  *   希望講清楚是幾月幾號、星期幾，不是只看日期還要自己換算星期幾。純文字呈現
  *   改動，不影響任何判斷/排除邏輯。新增 `_weekdayCh_(d)`，`sendReminders()` 裡
@@ -220,8 +241,11 @@ function doPost(e) {
     var action = body.action || "";
 
     if (action === "setWeek") {
-      var sh2 = ensureSheet_(ss, "本週名單", ["印日期","區","姓名"]);
-      writeAllRowsFast_(sh2, ["印日期","區","姓名"], body.rows || []);
+      // v3.59（demo階段，尚未定案）：第4欄「治療日」——印藥水日跟實際要給病人用的
+      // 治療日不是同一天（白班提前1天印、小夜提前2天印），LINE提醒只講印日期，
+      // 同仁看訊息會搞不清楚這次印的是「明天」還是「後天」要用的藥水。
+      var sh2 = ensureSheet_(ss, "本週名單", ["印日期","區","姓名","治療日"]);
+      writeAllRowsFast_(sh2, ["印日期","區","姓名","治療日"], body.rows || []);
       // v5.9：名單送到的當下，立刻補發「已經過期還沒發過」的提醒，不用等隔天9點多的
       // 固定排程——這樣不管玉繡幾點送出名單，只要有人的提醒窗口已經過了，送出的當下
       // 就會馬上補發，不會卡在「送太晚、當天排程已經跑過」這個縫隙裡（見接續包第二十節）。
@@ -480,6 +504,9 @@ function sendReminders(catchUp) {
   var head = rows[0].map(function(x) { return String(x).trim(); });
   var iD = head.indexOf("印日期"); if (iD < 0) iD = head.indexOf("上班日");
   var iZ = head.indexOf("區"), iN = head.indexOf("姓名");
+  // v3.59（demo階段，尚未定案）：舊資料/舊版app.py送來的列沒有這欄，iT會是-1，
+  // 下面讀取時用 iT>=0 判斷，沒有就留空字串，訊息會省略這段、不會整個壞掉。
+  var iT = head.indexOf("治療日");
 
   var map = buildUserMap_(ss);
   // v6.4 修正（獨立稽查低-14）：以前 bucket 只用姓名當 key，同一人「雙印」（一週印
@@ -503,6 +530,7 @@ function sendReminders(catchUp) {
     var Astr = Utilities.formatDate(aDay, tz, "yyyy-MM-dd");
 
     var nm2 = String(rows[r][iN]).trim(), area = String(rows[r][iZ]).trim();
+    var treatDate = iT >= 0 ? String(rows[r][iT]).trim() : "";
     if (!nm2) continue;
 
     var bucket = null;
@@ -518,7 +546,7 @@ function sendReminders(catchUp) {
     if (!bucket) continue;
 
     var bkey = nm2 + "|" + Pstr;   // 雙印時兩個印藥水日各自一個 key，不會互相覆蓋
-    if (!bucket[bkey]) bucket[bkey] = {name: nm2, areas: [], printStr: Pstr};
+    if (!bucket[bkey]) bucket[bkey] = {name: nm2, areas: [], printStr: Pstr, treatDate: treatDate};
     if (area && bucket[bkey].areas.indexOf(area) < 0) bucket[bkey].areas.push(area);
   }
 
@@ -549,12 +577,22 @@ function sendReminders(catchUp) {
       var md = Utilities.formatDate(_printDate, tz, "M/d") + "(" + _weekdayCh_(_printDate) + ")";
       var zone = info.areas.join("、");
       var zpart = zone ? ("「" + zone + "」") : "";
+      // v3.59（demo階段，尚未定案）：使用者反映只看「印日期」會忘記這批藥水是給
+      // 哪一天治療用的（白班提前1天印、小夜提前2天印，印日期≠治療日）。把
+      // 「治療日」（排班.py已經算好的「週X M/D」格式）轉成跟印日期一致的
+      // 「M/D(週X)」樣式，插進「要印...的藥水」這句裡。沒有這欄資料（例如舊版
+      // app.py送來的資料還沒含這欄）就整段省略，不強求。
+      var treatLabel = "";
+      if (info.treatDate) {
+        var _tm = info.treatDate.match(/^(週[一二三四五六日])(\d{1,2}\/\d{1,2})$/);
+        treatLabel = _tm ? (_tm[2] + "(" + _tm[1] + ")") : info.treatDate;
+      }
       // v6.2（#16）：印藥水日已經過去了才補發的情況，文案要講清楚是補發，
       // 不能照講「今天」——那個日期根本不是今天，同仁會看不懂或以為排錯。
       var overdue = info.printStr < todayStr;
       // v6.2（#14）：只有真的送成功才寫「提醒紀錄」。送失敗就不寫，讓下一次執行
       // 自動重試，v6.0 健康檢查也才抓得到「這個人完全沒有紀錄」。
-      if (!pushLine_(uid2, makeMsg(md, zpart, overdue))) {
+      if (!pushLine_(uid2, makeMsg(md, zpart, overdue, treatLabel))) {
         Logger.log("發送失敗，不寫提醒紀錄以便下次重試：" + type + "|" + name + "|" + info.printStr);
         failed++;
         continue;
@@ -564,15 +602,17 @@ function sendReminders(catchUp) {
       sent++;
     }
   }
-  flush_(advance, "前一天", function(md, zpart, overdue) {
+  flush_(advance, "前一天", function(md, zpart, overdue, treatLabel) {
     // 提前提醒這一層的印藥水日一定還沒到（catchUp 只在 Pstr > todayStr 時歸到這層），
     // 所以照原本的講法即可，overdue 不會是 true。
-    return "🔔 記得 " + md + " 要印" + zpart + "藥水喔！🙏";
+    var treatPart = treatLabel ? (treatLabel + "的") : "";
+    return "🔔 記得 " + md + " 要印" + zpart + treatPart + "藥水喔！🙏";
   });
-  flush_(sameday, "當天", function(md, zpart, overdue) {
+  flush_(sameday, "當天", function(md, zpart, overdue, treatLabel) {
+    var treatPart = treatLabel ? (treatLabel + "的") : "";
     return overdue
-      ? "⚠️ 補發通知：" + md + " 就要印" + zpart + "藥水（這個日期已經過了），如果還沒印請盡快處理 🙏"
-      : "⚠️ 今天 " + md + " 就要印" + zpart + "藥水喔！別忘了 🙏";
+      ? "⚠️ 補發通知：" + md + " 就要印" + zpart + treatPart + "藥水（這個日期已經過了），如果還沒印請盡快處理 🙏"
+      : "⚠️ 今天 " + md + " 就要印" + zpart + treatPart + "藥水喔！別忘了 🙏";
   });
 
   Logger.log((catchUp ? "[補發]" : "[固定排程]") + "提醒完成：提前 " + Object.keys(advance).length + " 人、當天 "
